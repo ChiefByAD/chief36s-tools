@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Cover cache and generated reports
+.chief-boxarts-cache/
+boxarts-report.txt
+games-list.txt
+my-r36s-games.html
+my-r36s-games.csv
+
+# Backups and recordings
+Chief36S-backup-*/
+Chief36S-saves-*/
+r36s-*.png
+r36s-recording-*.mp4
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local config, logs and exports
+.chief36s-tools.json
+.chief36s-tools.json.tmp
+chief36s-log.txt
+chief36s-settings*.json
+.chief36s-speedtest.tmp
+docs/*.tmp
