@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.3.2 - 2026-12-31
+
+Bug fixes reported by itskenny0 (andr36oid). Thank you!
+
+- Sort ROMs: .cue files are only copied as a set with every .bin
+  they reference, multi-track included, and never split or taken
+  out of a game's own folder. Ambiguous .chd/.pbp/.iso/.md files
+  are skipped instead of guessed into psx/psp/megadrive, so
+  Dreamcast/Saturn games and readme .md files stay safe.
+- Remove Duplicates: only scans the card, so a copy in Download
+  can never cause the EASYROMS copy to be deleted. The keeper is
+  the copy with cover/save/state companions first, then the
+  tidiest name; companions move to the keeper if free.
+- Fix Names: multi-track cue sets are renamed as one unit and the
+  .cue contents are updated for every track .bin, with rollback
+  on failure.
+- Install New Games: only renames files installed in that run,
+  not the whole library.
+- Renaming now also takes .state1, .state2, .state.auto and other
+  state variants along, including saves/ and states/ subfolders.
+
 ## 1.3.1 - 2026-12-25
 
 Bug-fix release after a full audit. No new tools.

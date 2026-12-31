@@ -6,6 +6,7 @@ This tool never downloads ROMs. It organizes game files you already
 own, fetches box art, and talks to the console over ADB.
 """
 import difflib
+import unicodedata
 import json
 import os
 import re
@@ -29,7 +30,7 @@ SYSTEMS = {
     "psp": ("Sony - PlayStation Portable", {".iso", ".cso"}),
 }
 CACHE = os.path.join(os.path.expanduser("~"), ".chief-boxarts-cache")
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 OS_OPTIONS = ("darkos", "andr36oid")
 OS_LABELS = {"darkos": "dArkOS", "andr36oid": "andr36oid"}
 
@@ -92,7 +93,8 @@ def load_config():
     if not isinstance(favorites, list):
         favorites = []
     favorites = list(dict.fromkeys(
-        str(f)[:100] for f in favorites if str(f).strip()))[:200]
+        f[:100] for f in favorites
+        if isinstance(f, str) and f.strip()))[:200]
     window = data.get("window") if isinstance(data.get("window"), str) else ""
     appearance = dict(DEFAULT_APPEARANCE)
     if isinstance(data.get("appearance"), dict):
@@ -105,7 +107,8 @@ def load_config():
     if not isinstance(recent, list):
         recent = []
     recent = list(dict.fromkeys(
-        str(r)[:100] for r in recent if str(r).strip()))[:8]
+        r[:100] for r in recent
+        if isinstance(r, str) and r.strip()))[:8]
     return {"os": data["os"], "favorites": favorites,
             "settings": settings, "window": window,
             "appearance": appearance, "recent": recent}
@@ -141,6 +144,9 @@ def clear_config():
 
 
 def clean(name):
+    # Pokémon -> Pokemon, so accented names still match cover lists
+    name = unicodedata.normalize("NFKD", str(name))
+    name = "".join(c for c in name if not unicodedata.combining(c))
     name = re.sub(r"\(.*?\)|\[.*?\]", " ", name)
     name = name.replace("&", " and ")
     name = re.sub(r"[^a-z0-9]+", " ", name.lower())
@@ -208,7 +214,8 @@ def find_card():
     found = []
     for drive in _mount_roots():
         try:
-            entries = {e.lower() for e in os.listdir(drive)}
+            entries = {e.lower() for e in os.listdir(drive)
+                       if os.path.isdir(os.path.join(drive, e))}
         except Exception:
             continue
         hits = [f for f in SYSTEMS if f in entries]
@@ -228,35 +235,56 @@ TYPES = ("Named_Boxarts", "Named_Titles", "Named_Snaps")
 
 def get_index(system_name):
     """Fetch cover names for box art, title screens and snaps.
-    One GitHub tree listing, then cached. Returns a dict of
-    clean name -> (type, filename); box art wins."""
+    One GitHub tree listing, then cached for 30 days. A stale cache
+    is refreshed, but kept as fallback when the network fails.
+    Returns clean name -> (type, filename); box art wins."""
     os.makedirs(CACHE, exist_ok=True)
     cache_file = os.path.join(CACHE, system_name + ".all.txt")
     entries = None
+    cache_fresh = False
     if os.path.exists(cache_file) and os.path.getsize(cache_file) > 100:
         with open(cache_file, encoding="utf-8", errors="ignore") as f:
             entries = [line.split("\t", 1) for line in f.read().splitlines()
                        if "\t" in line]
         entries = [e for e in entries if e[0] in TYPES and e[1]]
         if not entries:
-            entries = None  # corrupt cache: refetch below
+            entries = None
         else:
-            print("  cover list from cache:", system_name)
-    if entries is None:
+            try:
+                cache_fresh = (time.time() - os.path.getmtime(cache_file)
+                               < 30 * 24 * 3600)
+            except Exception:
+                cache_fresh = False
+            print("  cover list from cache:" if cache_fresh
+                  else "  cover list cache is old, refreshing:",
+                  system_name)
+    if entries is None or not cache_fresh:
+        stale_entries = entries
         repo = system_name.replace(" ", "_")
         api = f"https://api.github.com/repos/libretro-thumbnails/{repo}/git/trees/master?recursive=1"
         print("  fetching cover list:", system_name)
-        data = json.loads(fetch(api, timeout=120).decode("utf-8", "ignore"))
-        entries = []
-        for item in data.get("tree", []):
-            parts = str(item.get("path", "")).split("/")
-            if len(parts) == 2 and parts[0] in TYPES and parts[1].lower().endswith(".png"):
-                entries.append([parts[0], parts[1]])
-        if entries:
-            with open(cache_file, "w", encoding="utf-8") as f:
-                f.write("\n".join(t + "\t" + n for t, n in entries))
+        try:
+            data = json.loads(fetch(api, timeout=120).decode("utf-8", "ignore"))
+        except Exception:
+            if not stale_entries:
+                raise
+            print("  refresh failed, using the cached cover list")
+            data = None
+            entries = stale_entries
+        if data is not None:
+            entries = []
+            for item in data.get("tree", []):
+                parts = str(item.get("path", "")).split("/")
+                if len(parts) == 2 and parts[0] in TYPES and parts[1].lower().endswith(".png"):
+                    entries.append([parts[0], parts[1]])
+            if entries:
+                tmp = cache_file + ".part"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write("\n".join(t + "\t" + n for t, n in entries))
+                os.replace(tmp, cache_file)
+            elif stale_entries:
+                entries = stale_entries
     covers = {}
-    # box art first, then titles, then snaps: first wins per game name
     for wanted in TYPES:
         for typ, base in entries or []:
             if typ == wanted:
@@ -324,7 +352,8 @@ def match_cover(stem, covers):
         cover_words = frozenset(cover_key.split())
         if cover_words == key_words:
             return filename
-        if key_words and key_words <= cover_words:
+        if key_words and key_words <= cover_words \
+                and len(cover_words) - len(key_words) <= 2:
             subset.append((len(cover_words), filename))
     if subset:
         return min(subset)[1]
@@ -359,6 +388,11 @@ def write_gamelist(path, games):
                     entries[os.path.basename(p)] = game_el
         except Exception:
             entries = {}
+            # never silently destroy a corrupt gamelist: keep a copy
+            try:
+                _copy_atomic(list_file, _unique_dest(list_file + ".corrupt.bak"))
+            except Exception:
+                pass
     root = ET.Element("gameList")
     for game in games:
         stem = os.path.splitext(game)[0]
@@ -437,15 +471,18 @@ def process_folder(root, folder):
         print("  - no cover:", g)
     # remove duplicate cover files with identical content;
     # the first one always stays
-    import hashlib
     game_stems = {os.path.splitext(g)[0] for g in games}
     hashes = {}
     for name in sorted(os.listdir(images)):
         path_file = os.path.join(images, name)
-        if not os.path.isfile(path_file):
+        if not os.path.isfile(path_file) or name.startswith("."):
             continue
-        with open(path_file, "rb") as f:
-            digest = hashlib.md5(f.read()).hexdigest()
+        if os.path.splitext(name)[1].lower() not in (".png", ".jpg", ".jpeg"):
+            continue  # never delete non-cover files from images/
+        try:
+            digest = _hash_file(path_file)
+        except Exception:
+            continue
         if digest in hashes and os.path.splitext(name)[0] not in game_stems:
             # only remove identical covers no game points at; two games
             # may legitimately share the same cover image
@@ -539,96 +576,303 @@ def _update_cue_reference(cue_path, old_bin, new_bin):
             text = f.read()
     except Exception:
         return False
-    if old_bin not in text:
+    new_text = re.sub(re.escape(old_bin), new_bin.replace("\\", "\\\\"),
+                      text, flags=re.I)
+    if new_text == text:
         return False
-    with open(cue_path, "w", encoding="utf-8") as f:
-        f.write(text.replace(old_bin, new_bin))
+    tmp = cue_path + ".chief36s-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new_text)
+    os.replace(tmp, cue_path)
     return True
 
 
 # Extensions that belong to more than one system: sorting them by
 # extension alone puts PSP ISOs in psx and PS1 bins in megadrive.
-AMBIGUOUS_EXTS = {".bin", ".iso", ".md"}
+AMBIGUOUS_EXTS = {".bin", ".iso", ".md", ".chd", ".pbp", ".cue"}
+# .chd/.pbp/.iso can be PS1, PSP, Dreamcast, Saturn... extension alone
+# cannot tell, so they are never guessed into psx/psp.
+# .md can be a readme. .cue is only sorted together with its .bin set.
+
+
+def _cue_references(cue_path):
+    """Bin file names a .cue points at (FILE "..." lines), in order."""
+    refs = []
+    try:
+        with open(cue_path, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                m = re.match(r'\s*FILE\s+"([^"]+)"', line, re.I)
+                if m and m.group(1) not in refs:
+                    refs.append(m.group(1))
+    except Exception:
+        pass
+    return refs
 
 
 def _sort_target(name, siblings):
     """System folder for a Downloads file, or None to skip it.
-    A .bin with a matching .cue is a PS1 game; other ambiguous
-    extensions are skipped rather than guessed."""
+    Ambiguous extensions are skipped rather than guessed. A .cue/.bin
+    set is handled as one unit by sort_roms, never file by file."""
     stem, ext = os.path.splitext(name)
     ext = ext.lower()
-    if ext == ".bin" and any(s.lower() == (stem + ".cue").lower()
-                             for s in siblings):
-        return "psx"
     if ext in AMBIGUOUS_EXTS:
         return None
     return EXT_TO_FOLDER.get(ext)
 
 
-def fix_names(apply=False, log=print):
-    cards = find_card()
-    if not cards:
-        log("No card found."); return
-    root, folders = cards[0]
-    changed = 0
+
+def _iter_games(root, folders):
+    """Yield (folder, path, name, stem) once per game. PS1 bin+cue
+    count as one game (the cue); a bin without cue still counts.
+    Hidden files are ignored everywhere, consistently."""
     for folder in folders:
         path = folder_path(root, folder)
-        for game in sorted(os.listdir(path)):
-            stem, ext = os.path.splitext(game)
-            if ext.lower() not in SYSTEMS[folder][1]:
+        try:
+            names = sorted(os.listdir(path), key=str.lower)
+        except Exception:
+            continue
+        cue_stems = {os.path.splitext(n)[0].lower() for n in names
+                     if n.lower().endswith(".cue")}
+        for name in names:
+            stem, ext = os.path.splitext(name)
+            if name.startswith(".") or ext.lower() not in SYSTEMS[folder][1]:
                 continue
-            if not os.path.isfile(os.path.join(path, game)):
-                continue  # already renamed as a companion (bin/cue)
+            if folder == "psx" and ext.lower() == ".bin" \
+                    and stem.lower() in cue_stems:
+                continue
+            if os.path.isfile(os.path.join(path, name)):
+                yield folder, path, name, stem
+
+
+def _game_size(path, name):
+    """Size of a game file; a PS1 cue includes its bin."""
+    try:
+        size = os.path.getsize(os.path.join(path, name))
+    except Exception:
+        return 0
+    stem, ext = os.path.splitext(name)
+    if ext.lower() == ".cue":
+        try:
+            for other in os.listdir(path):
+                if other.lower() == (stem + ".bin").lower():
+                    size += os.path.getsize(os.path.join(path, other))
+                    break
+        except Exception:
+            pass
+    return size
+
+
+def _has_cover(path, stem):
+    return any(os.path.isfile(os.path.join(path, "images", stem + e))
+               for e in (".png", ".jpg", ".jpeg"))
+
+
+def _write_manifest(dest, kind, files):
+    """Small JSON manifest inside a backup so Verify Backup can
+    compare without guessing what the backup should contain."""
+    try:
+        entries = []
+        for full in files:
+            try:
+                entries.append({"path": os.path.relpath(full, dest),
+                                "size": os.path.getsize(full)})
+            except Exception:
+                pass
+        with open(os.path.join(dest, "chief36s-manifest.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"kind": kind, "files": entries}, f, indent=2)
+    except Exception:
+        pass
+
+
+def fix_names(apply=False, log=print, only_paths=None):
+    """Tidy game names. With only_paths, rename ONLY those files
+    (Install New Games uses this so the whole library is never
+    renamed). PS1 cue sets are renamed as one unit: cue + every
+    referenced bin, and the cue contents are updated."""
+    cards = find_card()
+    if not cards:
+        log("No card found."); return []
+    root, folders = cards[0]
+    only = None
+    if only_paths is not None:
+        only = {os.path.normcase(os.path.abspath(x)) for x in only_paths}
+    changed, renamed = 0, []
+    handled = set()
+    for folder in folders:
+        path = folder_path(root, folder)
+        try:
+            entries = sorted(os.listdir(path))
+        except Exception:
+            continue
+        # First: PS1 cue sets (multi-track bins belong to the cue)
+        for game in entries:
+            if not game.lower().endswith(".cue"):
+                continue
+            cue_path = os.path.join(path, game)
+            refs = [os.path.basename(r) for r in _cue_references(cue_path)]
+            for ref in refs:
+                handled.add(os.path.normcase(os.path.join(path, ref)))
+            if only is not None and os.path.normcase(
+                    os.path.abspath(cue_path)) not in only:
+                continue
+            stem = os.path.splitext(game)[0]
+            new_stem = pretty_name(stem)
+            if new_stem == stem or not new_stem:
+                continue
+            plan = [(cue_path, os.path.join(path, new_stem + ".cue"))]
+            for ref in refs:
+                ref_stem, ref_ext = os.path.splitext(ref)
+                suffix = ref_stem[len(stem):] if ref_stem.lower().startswith(
+                    stem.lower()) else " " + ref_stem
+                plan.append((os.path.join(path, ref),
+                             os.path.join(path, new_stem + suffix + ref_ext.lower())))
+            for old, _k in _companions(cue_path):
+                if os.path.normcase(old) in {os.path.normcase(o) for o, _ in plan}:
+                    continue
+                old_name = os.path.basename(old)
+                save_stem = _save_stem(old_name)
+                suffix = old_name[len(save_stem):] if save_stem else \
+                    os.path.splitext(old_name)[1]
+                plan.append((old, os.path.join(os.path.dirname(old),
+                                               new_stem + suffix)))
+            if any(not os.path.isfile(o) for o, _ in plan[:1 + len(refs)]):
+                log(f"{folder}: {game} has a missing bin, skipped")
+                continue
+            if any(os.path.exists(n) and not os.path.samefile(o, n)
+                   for o, n in plan if os.path.exists(o)):
+                log(f"{folder}: {game} -> {new_stem}.cue already exists, skipped")
+                continue
+            log(f"{folder}: {game} -> {new_stem}.cue (+{len(plan)-1} files)"
+                + ("" if apply else "  (preview)"))
+            if apply:
+                done = []
+                try:
+                    for old, new in plan:
+                        if os.path.isfile(old):
+                            _rename_case_safe(old, new); done.append((old, new))
+                    new_cue = plan[0][1]
+                    for (old, new) in plan[1:1 + len(refs)]:
+                        _update_cue_reference(new_cue, os.path.basename(old),
+                                              os.path.basename(new))
+                except Exception as e:
+                    log(f"{game}: rename failed ({e}), rolling back")
+                    for old, new in reversed(done):
+                        try: _rename_case_safe(new, old)
+                        except Exception: pass
+                    continue
+                changed += 1; renamed.append(plan[0][1])
+        # Then: normal single-file games
+        for game in entries:
+            full = os.path.join(path, game)
+            if os.path.normcase(full) in handled:
+                continue
+            if only is not None and os.path.normcase(
+                    os.path.abspath(full)) not in only:
+                continue
+            stem, ext = os.path.splitext(game)
+            if ext.lower() not in SYSTEMS[folder][1] or \
+                    ext.lower() in (".cue", ".bin"):
+                continue
+            if not os.path.isfile(full):
+                continue
             new_stem = pretty_name(stem)
             if new_stem == stem or not new_stem:
                 continue
             new_name = new_stem + ext.lower()
             target = os.path.join(path, new_name)
-            same_file = os.path.exists(target) and os.path.samefile(
-                os.path.join(path, game), target)
-            if os.path.exists(target) and not same_file:
+            if os.path.exists(target) and not os.path.samefile(full, target):
                 log(f"{folder}: {game} -> {new_name} already exists, skipped")
                 continue
             log(f"{folder}: {game} -> {new_name}" + ("" if apply else "  (preview)"))
             if apply:
-                _rename_case_safe(os.path.join(path, game), target)
-                # rename cover, saves and states along with it
-                for sub, suffix in (("images", ".png"), ("images", ".jpg"),
-                                    ("images", ".jpeg"), ("", ".srm"),
-                                    ("", ".sav"), ("", ".rtc"),
-                                    ("", ".state"), ("", ".cue")):
-                    old = os.path.join(path, sub, stem + suffix)
-                    new = os.path.join(path, sub, new_stem + suffix)
-                    if os.path.exists(old) and not os.path.exists(new):
-                        os.rename(old, new)
-                # PS1: keep the cue pointing at the renamed bin
-                if ext.lower() == ".bin":
-                    cue = os.path.join(path, new_stem + ".cue")
-                    if os.path.isfile(cue):
-                        _update_cue_reference(cue, game, new_name)
-                changed += 1
+                companions = _companions(full)
+                _rename_case_safe(full, target)
+                for old, _kind in companions:
+                    old_name = os.path.basename(old)
+                    save_stem = _save_stem(old_name)
+                    suffix = old_name[len(save_stem):] if save_stem else \
+                        os.path.splitext(old_name)[1]
+                    new = os.path.join(os.path.dirname(old), new_stem + suffix)
+                    if not os.path.exists(new):
+                        _rename_case_safe(old, new)
+                changed += 1; renamed.append(target)
     if apply:
         log(f"Names fixed: {changed}. Run Covers: All afterwards to refresh the gamelist.")
     else:
         log("This was a preview, nothing changed. Press Fix Names to apply.")
+    return renamed
 
-def sort_roms(log=print):
+
+def _copy_cue_set(src_dir, cue_name, dest_dir, log):
+    """Copy a .cue plus every .bin it references, or nothing.
+    Returns True when copied. Never splits the set, never overwrites."""
+    refs = _cue_references(os.path.join(src_dir, cue_name))
+    if not refs:
+        log(f"{cue_name}: cue lists no bin file, skipped")
+        return False
+    names = [cue_name] + [os.path.basename(r) for r in refs]
+    for name in names:
+        if not os.path.isfile(os.path.join(src_dir, name)):
+            log(f"{cue_name}: {name} is missing next to the cue, "
+                "whole set skipped")
+            return False
+        if os.path.exists(os.path.join(dest_dir, name)):
+            log(f"{name} already in psx, whole cue set skipped")
+            return False
+    os.makedirs(dest_dir, exist_ok=True)
+    copied = []
+    try:
+        for name in names:
+            _copy_atomic(os.path.join(src_dir, name),
+                         os.path.join(dest_dir, name))
+            copied.append(name)
+    except Exception as e:
+        for name in copied:  # roll back: no half a game on the card
+            try:
+                os.remove(os.path.join(dest_dir, name))
+            except Exception:
+                pass
+        log(f"{cue_name}: copy failed ({e}), set rolled back")
+        return False
+    log(f"{cue_name} + {len(names) - 1} bin file(s) -> psx")
+    return True
+
+
+def sort_roms(log=print, source=None):
     """Copy ROMs from Downloads to the right folder on card 2.
     Copy only: deletes nothing, overwrites nothing. Ambiguous
-    extensions (.iso, .bin without cue, .md) are skipped, not guessed:
-    a PSP ISO and a PS1 ISO cannot be told apart by extension."""
+    extensions (.iso, .chd, .pbp, .md, .bin without cue) are skipped,
+    not guessed. A .cue is copied only together with all its .bins.
+    Returns list of destination paths copied."""
     cards = find_card()
     if not cards:
-        log("No card found."); return
+        log("No card found."); return []
     root, _ = cards[0]
-    downloads = os.path.join(os.path.expanduser("~"), "Downloads")
+    downloads = source or os.path.join(os.path.expanduser("~"), "Downloads")
     if not os.path.isdir(downloads):
-        log("Downloads folder not found."); return
+        log("Downloads folder not found."); return []
     names = sorted(os.listdir(downloads))
-    moved = skipped = 0
+    moved, skipped, copied_paths = 0, 0, []
+    handled_bins = set()
+    for name in names:
+        if name.lower().endswith(".cue") and \
+                os.path.isfile(os.path.join(downloads, name)):
+            for ref in _cue_references(os.path.join(downloads, name)):
+                handled_bins.add(os.path.basename(ref).lower())
     for name in names:
         src = os.path.join(downloads, name)
         if not os.path.isfile(src):
+            continue
+        if name.lower() in handled_bins:
+            continue  # copied (or skipped) as part of its cue set
+        if name.lower().endswith(".cue"):
+            dest_dir = folder_path(root, "psx")
+            if _copy_cue_set(downloads, name, dest_dir, log):
+                moved += 1
+                copied_paths.append(os.path.join(dest_dir, name))
+            else:
+                skipped += 1
             continue
         folder = _sort_target(name, names)
         if not folder:
@@ -647,8 +891,11 @@ def sort_roms(log=print):
         except Exception as e:
             log(f"{name}: copy failed ({e})"); continue
         log(f"{name} -> {folder}"); moved += 1
+        copied_paths.append(dest)
     log(f"Sorted: {moved} games copied, {skipped} ambiguous skipped. "
         "Downloads was not touched.")
+    return copied_paths
+
 
 def backup_card(log=print):
     """Copy games, covers and saves from card 2 to Documents."""
@@ -660,11 +907,27 @@ def backup_card(log=print):
     stamp = datetime.datetime.now().strftime("%Y-%m-%d-%H%M")
     dest = _unique_dest(os.path.join(os.path.expanduser("~"), "Documents", "Chief36S-backup-" + stamp))
     os.makedirs(dest, exist_ok=True)
+    copied, failed = [], []
     for folder in folders:
-        shutil.copytree(folder_path(root, folder), os.path.join(dest, folder),
-                        dirs_exist_ok=True)
+        src_dir = folder_path(root, folder)
+        for dirpath, _dirs, files in os.walk(src_dir):
+            for name in files:
+                src = os.path.join(dirpath, name)
+                rel = os.path.relpath(src, root)
+                target = os.path.join(dest, rel)
+                try:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    _copy_atomic(src, target)
+                    copied.append(target)
+                except Exception as e:
+                    failed.append(f"{rel}: {e}")
         log(f"backup: {folder}")
-    log(f"Backup done in Documents: {os.path.basename(dest)}")
+    _write_manifest(dest, "card", copied)
+    for item in failed:
+        log("could not copy " + item)
+    log(f"Backup done in Documents: {os.path.basename(dest)} "
+        f"({len(copied)} files" + (f", {len(failed)} failed" if failed else "") + ")")
+    return dest
 
 
 # ---------- more R36S tools ----------
@@ -678,9 +941,7 @@ def card_info(log=print):
     log(f"Card {root}: {used//2**30} GB used, {free//2**30} GB free of {total//2**30} GB")
     for folder in folders:
         path = folder_path(root, folder)
-        games = [f for f in os.listdir(path)
-                 if os.path.splitext(f)[1].lower() in SYSTEMS[folder][1]
-                 and os.path.isfile(os.path.join(path, f))]
+        games = [name for _f, _p, name, _s in _iter_games(root, [folder])]
         covers = 0
         images = os.path.join(path, "images")
         if os.path.isdir(images):
@@ -688,7 +949,7 @@ def card_info(log=print):
                           if f.lower().endswith((".png", ".jpg", ".jpeg"))])
         log(f"{folder}: {len(games)} games, {covers} covers")
 
-def list_games(log=print):
+def list_games(log=print, write_file=True):
     """All games on card 2 as a tidy list, per system, with a total.
     Also saves the same list as games-list.txt on the card.
     Changes or deletes nothing about the games themselves."""
@@ -697,6 +958,9 @@ def list_games(log=print):
         log("No card found. Insert card 2 into your computer and try again.")
         return []
     root, folders = cards[0]
+    if len(cards) > 1:
+        log(f"Note: {len(cards)} cards found, using {root}. "
+            "Unplug the other card if this is the wrong one.")
     lines = [f"Games on card {root}", ""]
     total = 0
     total_bytes = 0
@@ -750,6 +1014,8 @@ def list_games(log=print):
     lines.append(f"Total: {total} games, {total_bytes / (1024 ** 3):.2f} GB")
     for line in lines:
         log(line)
+    if not write_file:
+        return result
     try:
         out = os.path.join(root, "games-list.txt")
         with open(out, "w", encoding="utf-8") as f:
@@ -806,27 +1072,15 @@ def wrong_folder_check(log=print):
     return problems
 
 def missing_covers(log=print):
-    """List games without a cover, per system."""
+    """List games without a cover, per system. PS1 bin+cue count
+    as one game and are checked like every other game."""
     cards = find_card()
     if not cards:
         log("No card found."); return []
     root, folders = cards[0]
-    missing = []
-    for folder in folders:
-        path = folder_path(root, folder)
-        for name in sorted(os.listdir(path)):
-            stem, ext = os.path.splitext(name)
-            if ext.lower() not in SYSTEMS[folder][1]:
-                continue
-            if ext.lower() == ".cue":
-                continue
-            if folder == "psx" and ext.lower() == ".bin":
-                continue
-            if not os.path.isfile(os.path.join(path, name)):
-                continue
-            if not any(os.path.isfile(os.path.join(path, "images", stem + e))
-                       for e in (".png", ".jpg", ".jpeg")):
-                missing.append((folder, pretty_name(stem)))
+    missing = [(folder, pretty_name(stem))
+               for folder, path, _name, stem in _iter_games(root, folders)
+               if not _has_cover(path, stem)]
     if missing:
         for folder, name in missing:
             log(f"no cover: {folder} - {name}")
@@ -837,30 +1091,49 @@ def missing_covers(log=print):
 
 def backup_saves(log=print):
     """Back up saves only: small and fast."""
-    import shutil, datetime
+    import datetime
     cards = find_card()
     if not cards:
-        log("No card found."); return
+        log("No card found."); return None
     root, folders = cards[0]
     stamp = datetime.datetime.now().strftime("%Y-%m-%d-%H%M")
     dest = _unique_dest(os.path.join(os.path.expanduser("~"), "Documents", f"Chief36S-saves-{stamp}"))
-    count = 0
+    copied = []
     for folder in folders:
         path = folder_path(root, folder)
-        for name in os.listdir(path):
-            if os.path.splitext(name)[1].lower() in (".sav", ".srm", ".state", ".rtc"):
-                os.makedirs(os.path.join(dest, folder), exist_ok=True)
+        places = [(path, folder)]
+        for sub in ("saves", "states"):
+            if os.path.isdir(os.path.join(path, sub)):
+                places.append((os.path.join(path, sub), os.path.join(folder, sub)))
+        for place, rel_dir in places:
+            try:
+                names = os.listdir(place)
+            except Exception:
+                continue
+            for name in names:
+                if _save_stem(name) is None:
+                    continue
+                src = os.path.join(place, name)
+                if not os.path.isfile(src):
+                    continue
+                target = os.path.join(dest, rel_dir, name)
                 try:
-                    shutil.copy2(os.path.join(path, name),
-                                 os.path.join(dest, folder, name))
-                    count += 1
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    _copy_atomic(src, target)
+                    copied.append(target)
                 except Exception as e:
                     log(f"Could not copy {name}: {e}")
-    log(f"{count} saves backed up to Documents: {os.path.basename(dest)}")
+    if not copied:
+        log("No saves found on the card yet, so no backup was made.")
+        return None
+    _write_manifest(dest, "saves", copied)
+    log(f"{len(copied)} saves backed up to Documents: {os.path.basename(dest)}")
+    return dest
+
 
 def export_games_html(log=print):
     """Games list as a tidy HTML page on the card and in Documents."""
-    games = list_games(lambda *_: None)
+    games = list_games(lambda *_: None, write_file=False)
     if not games:
         log("No games found."); return
     import html as html_mod
@@ -902,13 +1175,15 @@ def clean_junk(log=print):
     removed = 0
     for dirpath, _dirs, files in os.walk(root):
         for name in files:
-            if name.lower() in junk_names or name.startswith("._"):
+            if name.lower() in junk_names or name.startswith("._") \
+                    or name.endswith(".part"):
                 try:
                     os.remove(os.path.join(dirpath, name))
                     removed += 1
                 except Exception:
                     pass
-    log(f"{removed} junk files removed. Games and saves untouched.")
+    log(f"{removed} junk files removed (including leftover .part temp "
+        "files). Games and saves untouched.")
 
 def check_andr36oid_update(log=print):
     """Show the latest andr36oid release on GitHub."""
@@ -992,6 +1267,7 @@ def backup_save_states(log=print):
     dest = _unique_dest(os.path.join(os.path.expanduser("~"), "Documents",
                                      f"Chief36S-states-{stamp}"))
     count = 0
+    copied = []
     for folder in folders:
         path = folder_path(root, folder)
         try:
@@ -1003,9 +1279,14 @@ def backup_save_states(log=print):
             if ".state" in low or low.endswith((".sav", ".srm")):
                 src = os.path.join(path, name)
                 if os.path.isfile(src):
-                    os.makedirs(os.path.join(dest, folder), exist_ok=True)
-                    shutil.copy2(src, os.path.join(dest, folder, name))
-                    count += 1
+                    target = os.path.join(dest, folder, name)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    try:
+                        _copy_atomic(src, target)
+                        copied.append(target)
+                        count += 1
+                    except Exception as e:
+                        log(f"Could not copy {name}: {e}")
     for extra in ("states", "saves"):
         src_dir = os.path.join(root, extra)
         if os.path.isdir(src_dir):
@@ -1014,9 +1295,14 @@ def backup_save_states(log=print):
                     rel = os.path.relpath(os.path.join(dirpath, name), root)
                     target = os.path.join(dest, rel)
                     os.makedirs(os.path.dirname(target), exist_ok=True)
-                    shutil.copy2(os.path.join(dirpath, name), target)
-                    count += 1
+                    try:
+                        _copy_atomic(os.path.join(dirpath, name), target)
+                        copied.append(target)
+                        count += 1
+                    except Exception as e:
+                        log(f"Could not copy {name}: {e}")
     if count:
+        _write_manifest(dest, "states", copied)
         log(f"{count} save state / save files backed up to Documents: "
             f"{os.path.basename(dest)}")
     else:
@@ -1055,6 +1341,18 @@ def bios_check(log=print):
     else:
         log("No bios folder with files found on card 2. Most games still "
             "run without one; a few systems (like PS1) work better with it.")
+    present = {entry.lower() for _f, entry, _s in found}
+    _root, folders = cards[0]
+    for folder in folders:
+        expected = EXPECTED_BIOS.get(folder)
+        if not expected:
+            continue
+        if any(name.lower() in present for name in expected):
+            log(f"{folder}: a commonly expected BIOS file is present.")
+        else:
+            log(f"{folder}: no BIOS found. Commonly expected name(s): "
+                + ", ".join(expected)
+                + " (in the bios folder; only use files you dumped yourself).")
     return found
 
 
@@ -1182,7 +1480,7 @@ def open_backups_folder(log=print):
 
 def largest_games(log=print, top=15):
     """The biggest games on the card, largest first. Look only."""
-    games = list_games(lambda *_: None)
+    games = list_games(lambda *_: None, write_file=False)
     if not games:
         log("No games found.")
         return []
@@ -1202,19 +1500,12 @@ def recently_added(log=print, top=15):
         return []
     root, folders = cards[0]
     found = []
-    for folder in folders:
-        path = folder_path(root, folder)
+    for folder, path, name, stem in _iter_games(root, folders):
         try:
-            names = os.listdir(path)
+            found.append((os.path.getmtime(os.path.join(path, name)),
+                          folder, pretty_name(stem)))
         except Exception:
             continue
-        for name in names:
-            stem, ext = os.path.splitext(name)
-            if ext.lower() not in SYSTEMS[folder][1] or ext.lower() == ".cue":
-                continue
-            full = os.path.join(path, name)
-            if os.path.isfile(full):
-                found.append((os.path.getmtime(full), folder, pretty_name(stem)))
     if not found:
         log("No games found.")
         return []
@@ -1229,7 +1520,7 @@ def recently_added(log=print, top=15):
 def export_games_csv(log=print):
     """Export the games list as CSV to Documents and the card."""
     import csv
-    games = list_games(lambda *_: None)
+    games = list_games(lambda *_: None, write_file=False)
     if not games:
         log("No games found.")
         return
@@ -1273,20 +1564,19 @@ def card_health(log=print):
     for folder in folders:
         path = folder_path(root, folder)
         size = 0
-        count = 0
+        count = len(list(_iter_games(root, [folder])))
         for dirpath, _dirs, files in os.walk(path):
             for name in files:
                 try:
                     size += os.path.getsize(os.path.join(dirpath, name))
                 except Exception:
                     pass
-                if os.path.splitext(name)[1].lower() in SYSTEMS[folder][1]:
-                    count += 1
+                pass
         log(f"  {folder}: {count} games, {size / (1024 * 1024):.0f} MB on the card")
 
 def games_per_system_chart(log=print):
     """Simple text bar chart of games per system."""
-    games = list_games(lambda *_: None)
+    games = list_games(lambda *_: None, write_file=False)
     if not games:
         log("No games found.")
         return
@@ -1487,6 +1777,9 @@ def doctor_report(log=print):
     if cards:
         root, folders = cards[0]
         lines.append(f"Card: found - {root} ({', '.join(folders)})")
+        if len(cards) > 1:
+            lines.append(f"Warning: {len(cards)} cards found; tools use "
+                         "the first one. Unplug the other if wrong.")
     else:
         lines.append("Card: not found (insert card 2 into your computer)")
     config = load_config()
@@ -1527,8 +1820,9 @@ def doctor_report(log=print):
 def _save_stem(name):
     """Game stem for a save/state file name, or None if not a save."""
     low = name.lower()
-    if ".state" in low:
-        return name[:low.index(".state")]
+    m = re.search(r"\.state(\d+|\.auto)?$", low)
+    if m:
+        return name[:m.start()]
     if low.endswith((".sav", ".srm", ".rtc")):
         return os.path.splitext(name)[0]
     return None
@@ -1574,31 +1868,48 @@ def orphan_saves(log=print):
 
 
 def _companions(path):
-    """Files that belong with a game: cover, saves, states, cue/bin pair.
-    Returns [(old_path, kind)] where kind is 'cover' or 'same folder'."""
+    """Files that belong with a game: cover, saves, states (including
+    .state1/.state2/.state.auto, also in saves/ and states/
+    subfolders), and every bin a cue references."""
     folder = os.path.dirname(path)
     stem, ext = os.path.splitext(os.path.basename(path))
-    found = []
-    try:
-        names = os.listdir(folder)
-    except Exception:
-        names = []
-    for name in names:
-        full = os.path.join(folder, name)
-        if full == path or not os.path.isfile(full):
+    found, seen = [], set()
+    def add(full, kind):
+        key = os.path.normcase(full)
+        if key not in seen and os.path.isfile(full):
+            seen.add(key); found.append((full, kind))
+    places = [folder] + [os.path.join(folder, sub)
+                         for sub in ("saves", "states")]
+    for place in places:
+        try:
+            names = os.listdir(place)
+        except Exception:
             continue
-        name_stem, name_ext = os.path.splitext(name)
-        save_stem = _save_stem(name)
-        if save_stem is not None and save_stem.lower() == stem.lower():
-            found.append((full, "same"))
-        elif name_stem.lower() == stem.lower() and \
-                {ext.lower(), name_ext.lower()} == {".bin", ".cue"}:
-            found.append((full, "same"))
+        for name in names:
+            full = os.path.join(place, name)
+            if os.path.normcase(full) == os.path.normcase(path):
+                continue
+            save_stem = _save_stem(name)
+            if save_stem is not None and save_stem.lower() == stem.lower():
+                add(full, "same")
+    if ext.lower() == ".cue":
+        for ref in _cue_references(path):
+            add(os.path.join(folder, os.path.basename(ref)), "same")
+    elif ext.lower() == ".bin":
+        try:
+            for name in os.listdir(folder):
+                if name.lower().endswith(".cue"):
+                    refs = [os.path.basename(r).lower()
+                            for r in _cue_references(os.path.join(folder, name))]
+                    if os.path.basename(path).lower() in refs:
+                        add(os.path.join(folder, name), "same")
+        except Exception:
+            pass
     images = os.path.join(folder, "images")
     if os.path.isdir(images):
         for name in os.listdir(images):
             if os.path.splitext(name)[0].lower() == stem.lower():
-                found.append((os.path.join(images, name), "cover"))
+                add(os.path.join(images, name), "cover")
     return found
 
 
@@ -1630,10 +1941,13 @@ def plan_rename(path, new_stem):
         old_dir = os.path.dirname(old)
         old_name = os.path.basename(old)
         save_stem = _save_stem(old_name)
+        old_stem, old_ext = os.path.splitext(old_name)
         if save_stem is not None and save_stem.lower() == stem.lower():
             suffix = old_name[len(save_stem):]
+        elif old_stem.lower().startswith(stem.lower()):
+            suffix = old_stem[len(stem):] + old_ext
         else:
-            suffix = os.path.splitext(old_name)[1]
+            suffix = " " + old_name
         plan.append((old, os.path.join(old_dir, new_stem + suffix)))
     targets = [os.path.normcase(new) for _old, new in plan]
     if len(set(targets)) != len(targets):
@@ -1685,7 +1999,7 @@ def plan_move(path, target_folder):
     if not os.path.isfile(path):
         raise ValueError("That game file does not exist.")
     folder = os.path.dirname(path)
-    if os.path.basename(folder) in SYSTEMS:
+    if os.path.basename(folder).lower() in SYSTEMS:
         base = os.path.dirname(folder)
     else:
         base = folder
@@ -1700,8 +2014,11 @@ def plan_move(path, target_folder):
             plan.append((old, os.path.join(dest_dir, "images", old_name)))
         else:
             plan.append((old, os.path.join(dest_dir, old_name)))
-    for _old, new in plan:
-        if os.path.exists(new):
+    targets = [os.path.normcase(new) for _old, new in plan]
+    if len(set(targets)) != len(targets):
+        raise ValueError("Two files would end up with the same name.")
+    for old, new in plan:
+        if os.path.exists(new) and not os.path.samefile(old, new):
             raise ValueError(f"Refusing to overwrite: {new} already exists.")
     return plan
 
@@ -1870,10 +2187,8 @@ def find_duplicates(log=print):
     found = 0
     for folder in folders:
         seen = {}
-        for game in sorted(os.listdir(folder_path(root, folder))):
-            stem, ext = os.path.splitext(game)
-            if ext.lower() not in SYSTEMS[folder][1]:
-                continue
+        for _f, _p, game, stem in _iter_games(root, [folder]):
+            ext = os.path.splitext(game)[1]
             key = clean(stem)
             if not key:
                 continue
@@ -1894,19 +2209,18 @@ def make_folders(log=print):
     log("All folders are ready: " + ", ".join(list(SYSTEMS) + ["ports", "tools", "apk", "bios"]))
 
 def install_new_games(log=print):
-    """Install new games from Downloads: unzip, sort onto card 2,
-    fix names, fetch covers and update the gamelist.
-    You download games yourself; this only installs your files.
-    Only zip files unpacked by this run are scanned for games, so
-    old folders in Downloads are never swept onto the card."""
+    """Install new games from Downloads: unzip new zips, copy loose
+    new games and unpacked games onto card 2, rename ONLY the files
+    this run installed, fetch covers for affected systems.
+    The existing library is never renamed or re-sorted."""
     import zipfile
     downloads = os.path.join(os.path.expanduser("~"), "Downloads")
     if not os.path.isdir(downloads):
-        log("Downloads folder not found."); return
+        log("Downloads folder not found."); return []
     cards = find_card()
     if not cards:
         log("No card found. Insert card 2 into your computer and try again.")
-        return
+        return []
     root, _ = cards[0]
     unpacked_dirs = []
     for name in sorted(os.listdir(downloads)):
@@ -1919,26 +2233,35 @@ def install_new_games(log=print):
             with zipfile.ZipFile(os.path.join(downloads, name)) as z:
                 total = sum(i.file_size for i in z.infolist())
                 if total > 8 * 1024 ** 3:
-                    log(f"{name}: unpacked size looks wrong "
-                        f"({total // 1024 ** 3} GB), skipped for safety")
+                    log(f"{name}: unpacked size looks wrong, skipped for safety")
                     continue
-                # extractall strips ".." and drive parts, but check
-                # anyway so nothing can land outside the target folder
                 target_real = os.path.realpath(target)
                 for info in z.infolist():
                     dest = os.path.realpath(os.path.join(target, info.filename))
-                    if dest != target_real and not dest.startswith(
-                            target_real + os.sep):
+                    if dest != target_real and not dest.startswith(target_real + os.sep):
                         raise ValueError(f"unsafe path in zip: {info.filename}")
                 z.extractall(target)
             unpacked_dirs.append(target)
             log(f"unzipped: {name}")
         except Exception as e:
             log(f"unzipping failed for {name}: {e}")
-    sort_roms(log)
+    installed = []
+    # Loose files in Downloads root (not old subfolders)
+    installed += sort_roms(log, source=downloads)
+    # Games inside zips unpacked by THIS run, cue sets kept together
     for base in unpacked_dirs:
         for dirpath, _dirs, files in os.walk(base):
+            handled = set()
             for name in files:
+                if name.lower().endswith(".cue"):
+                    dest_dir = folder_path(root, "psx")
+                    if _copy_cue_set(dirpath, name, dest_dir, log):
+                        installed.append(os.path.join(dest_dir, name))
+                    for ref in _cue_references(os.path.join(dirpath, name)):
+                        handled.add(os.path.basename(ref).lower())
+            for name in files:
+                if name.lower() in handled or name.lower().endswith(".cue"):
+                    continue
                 folder = _sort_target(name, files)
                 if not folder:
                     continue
@@ -1950,30 +2273,46 @@ def install_new_games(log=print):
                 try:
                     _copy_atomic(os.path.join(dirpath, name), dest)
                     log(f"{name} -> {folder}")
+                    installed.append(dest)
                 except Exception as e:
                     log(f"{name}: copy failed ({e})")
-    fix_names(True, log)
-    run_boxarts(None, log)
+    if installed:
+        # Rename ONLY what this run installed, never the whole library
+        fix_names(True, log, only_paths=installed)
+        affected = sorted({os.path.basename(os.path.dirname(x))
+                           for x in installed})
+        for folder in affected:
+            run_boxarts(folder, log)
+    else:
+        log("No new games installed, library untouched.")
     log("Install done. Eject the card safely and play.")
+    return installed
+
 
 def remove_duplicates(log=print):
-    """Remove duplicate games: only when the content is byte-identical.
-    The first copy always stays; saves and covers stay too.
-    PS1 bin/cue pairs are never touched."""
+    """Remove byte-identical duplicate games ON THE CARD only.
+    Downloads/internal storage are never scanned, so an EASYROMS
+    copy can never be deleted because a copy exists elsewhere.
+    Keeper priority: copy with cover/save/state companions first,
+    then the tidiest name. PS1 bin/cue pairs are never touched.
+    Companions of a removed copy move to the keeper if missing."""
     cards = find_card()
     if not cards:
-        log("No card found."); return
+        log("No card found."); return 0
     root, folders = cards[0]
     removed = 0
     for folder in folders:
         path = folder_path(root, folder)
-        seen = {}
-        for game in sorted(os.listdir(path)):
+        groups = {}
+        try:
+            entries = sorted(os.listdir(path), key=str.lower)
+        except Exception:
+            continue
+        for game in entries:
             stem, ext = os.path.splitext(game)
-            if ext.lower() not in SYSTEMS[folder][1]:
+            if ext.lower() not in SYSTEMS[folder][1] or \
+                    ext.lower() in (".cue", ".bin"):
                 continue
-            if ext.lower() in (".cue", ".bin"):
-                continue  # never break a PS1 bin/cue pair
             full = os.path.join(path, game)
             if not os.path.isfile(full) or os.path.getsize(full) == 0:
                 continue
@@ -1982,13 +2321,566 @@ def remove_duplicates(log=print):
             except Exception as e:
                 log(f"Could not read {game}: {e}")
                 continue
-            if digest in seen:
-                os.remove(full)
-                log(f"duplicate removed in {folder}: {game} (same as {seen[digest]})")
-                removed += 1
+            groups.setdefault((os.path.getsize(full), digest), []).append(game)
+        for (_size, _digest), games in groups.items():
+            if len(games) < 2:
+                continue
+            def keeper_key(game):
+                stem = os.path.splitext(game)[0]
+                companions = len(_companions(os.path.join(path, game)))
+                tidy = 0 if pretty_name(stem) == stem else 1
+                return (-companions, tidy, len(game), game.lower())
+            games.sort(key=keeper_key)
+            keeper = games[0]
+            keeper_stem = os.path.splitext(keeper)[0]
+            for game in games[1:]:
+                # keep saves/states/covers: move to keeper stem if free
+                for old, _kind in _companions(os.path.join(path, game)):
+                    old_name = os.path.basename(old)
+                    save_stem = _save_stem(old_name)
+                    suffix = old_name[len(save_stem):] if save_stem else \
+                        os.path.splitext(old_name)[1]
+                    new = os.path.join(os.path.dirname(old),
+                                       keeper_stem + suffix)
+                    if not os.path.exists(new):
+                        try:
+                            _rename_case_safe(old, new)
+                            log(f"kept {old_name} -> {keeper_stem + suffix}")
+                        except Exception:
+                            pass
+                try:
+                    os.remove(os.path.join(path, game))
+                    log(f"duplicate removed in {folder}: {game} "
+                        f"(kept {keeper})")
+                    removed += 1
+                except Exception as e:
+                    log(f"Could not remove {game}: {e}")
+    log(f"Done: {removed} duplicate games removed. "
+        "The best copy on the card always stays.")
+    return removed
+
+
+# ---------- save manager, cover quality, repair, backup verify ----------
+EXPECTED_BIOS = {
+    "psx": ("scph1001.bin", "scph5501.bin", "scph7001.bin"),
+    "gba": ("gba_bios.bin",),
+    "nds": ("bios7.bin", "bios9.bin", "firmware.bin"),
+    "megadrive": ("bios_MD.bin",),
+}
+
+
+def save_manager(log=print):
+    """Every save on the card, grouped per game, newest first.
+    Also lists games that have no save yet. Look only."""
+    import datetime
+    cards = find_card()
+    if not cards:
+        log("No card found."); return {}
+    root, folders = cards[0]
+    games = {}
+    for folder, path, _name, stem in _iter_games(root, folders):
+        games.setdefault((folder, stem.lower()), (folder, stem, []))
+    total_saves = 0
+    for folder in folders:
+        path = folder_path(root, folder)
+        places = [path] + [os.path.join(path, sub) for sub in ("saves", "states")
+                           if os.path.isdir(os.path.join(path, sub))]
+        for place in places:
+            try:
+                names = os.listdir(place)
+            except Exception:
+                continue
+            for name in names:
+                stem = _save_stem(name)
+                full = os.path.join(place, name)
+                if stem is None or not os.path.isfile(full):
+                    continue
+                key = (folder, stem.lower())
+                if key not in games:
+                    games[key] = (folder, stem + " (game missing)", [])
+                try:
+                    games[key][2].append((os.path.getmtime(full), name,
+                                           os.path.getsize(full)))
+                    total_saves += 1
+                except Exception:
+                    continue
+    with_save = [g for g in games.values() if g[2]]
+    without = [g for g in games.values() if not g[2]]
+    log(f"Saves: {total_saves} save files for {len(with_save)} games.")
+    for folder, stem, saves in sorted(with_save, key=lambda g: -max(s[0] for s in g[2])):
+        newest = max(saves)
+        when = datetime.datetime.fromtimestamp(newest[0]).strftime("%Y-%m-%d %H:%M")
+        log(f"  {folder} - {pretty_name(stem)}: {len(saves)} save(s), "
+            f"newest {when} ({newest[1]})")
+    if without:
+        log(f"Games without any save ({len(without)}):")
+        for folder, stem, _s in sorted(without):
+            log(f"  {folder} - {pretty_name(stem)}")
+    log("Nothing was changed. Use Back Up Saves Only to keep them safe.")
+    return {"with_save": len(with_save), "without_save": len(without),
+            "total_saves": total_saves}
+
+
+def duplicate_saves_check(log=print):
+    """Save files with identical content under different names.
+    Look only; identical saves can be intentional backups."""
+    cards = find_card()
+    if not cards:
+        log("No card found."); return []
+    root, folders = cards[0]
+    seen, dupes = {}, []
+    for folder in folders:
+        path = folder_path(root, folder)
+        places = [path] + [os.path.join(path, sub) for sub in ("saves", "states")
+                           if os.path.isdir(os.path.join(path, sub))]
+        for place in places:
+            try:
+                names = sorted(os.listdir(place), key=str.lower)
+            except Exception:
+                continue
+            for name in names:
+                full = os.path.join(place, name)
+                if _save_stem(name) is None or not os.path.isfile(full):
+                    continue
+                try:
+                    if os.path.getsize(full) == 0:
+                        continue
+                    digest = _hash_file(full)
+                except Exception:
+                    continue
+                if digest in seen:
+                    dupes.append((seen[digest], full))
+                else:
+                    seen[digest] = full
+    if dupes:
+        log(f"Identical save files ({len(dupes)} pairs):")
+        for first, second in dupes:
+            log(f"  {second}  (same content as {first})")
+        log("Nothing was deleted. Keep them if they are your backups.")
+    else:
+        log("No identical save files found.")
+    return dupes
+
+
+def _image_info(path):
+    """(format, width, height) for PNG/JPEG from the header, or
+    (None, 0, 0) when the file is not a real image."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64 * 1024)
+    except Exception:
+        return None, 0, 0
+    if head.startswith(b"\x89PNG\r\n\x1a\n") and len(head) >= 24:
+        return ("PNG", int.from_bytes(head[16:20], "big"),
+                int.from_bytes(head[20:24], "big"))
+    if head.startswith(b"\xff\xd8"):
+        i = 2
+        while i + 9 < len(head):
+            if head[i] != 0xFF:
+                break
+            marker = head[i + 1]
+            length = int.from_bytes(head[i + 2:i + 4], "big")
+            if marker in (0xC0, 0xC1, 0xC2):
+                return ("JPEG", int.from_bytes(head[i + 7:i + 9], "big"),
+                        int.from_bytes(head[i + 5:i + 7], "big"))
+            if length < 2:
+                break
+            i += 2 + length
+        return ("JPEG", 0, 0)
+    return None, 0, 0
+
+
+def cover_quality_check(log=print):
+    """Broken, tiny, huge or orphan covers. Look only."""
+    cards = find_card()
+    if not cards:
+        log("No card found."); return []
+    root, folders = cards[0]
+    problems = []
+    checked = 0
+    for folder in folders:
+        path = folder_path(root, folder)
+        game_stems = {stem.lower()
+                      for _f, _p, _n, stem in _iter_games(root, [folder])}
+        images = os.path.join(path, "images")
+        if not os.path.isdir(images):
+            continue
+        try:
+            names = sorted(os.listdir(images), key=str.lower)
+        except Exception:
+            continue
+        for name in names:
+            full = os.path.join(images, name)
+            stem, ext = os.path.splitext(name)
+            if not os.path.isfile(full) or name.startswith("."):
+                continue
+            if ext.lower() not in (".png", ".jpg", ".jpeg"):
+                continue
+            checked += 1
+            try:
+                size = os.path.getsize(full)
+            except Exception:
+                continue
+            fmt, width, height = _image_info(full)
+            if fmt is None:
+                problems.append(f"{folder}/{name}: not a real image file "
+                                "(broken download?)")
+            elif size < 2048:
+                problems.append(f"{folder}/{name}: only {size} bytes, "
+                                "probably a broken or empty cover")
+            elif width and (width < 100 or height < 100):
+                problems.append(f"{folder}/{name}: very small image "
+                                f"({width}x{height}), will look blurry")
+            if size > 2 * 1024 * 1024:
+                problems.append(f"{folder}/{name}: {size // 1024 // 1024} MB, "
+                                "much bigger than a cover needs to be")
+            if stem.lower() not in game_stems:
+                problems.append(f"{folder}/{name}: no game with this name "
+                                "(orphan cover)")
+    log(f"Covers checked: {checked}.")
+    if problems:
+        for problem in problems:
+            log("  " + problem)
+        log(f"{len(problems)} cover problems. Nothing was changed; "
+            "Covers: All re-fetches missing covers.")
+    else:
+        log("All covers look healthy.")
+    return problems
+
+
+def game_file_check(log=print):
+    """Zero-byte games, broken PS1 pairs, leftover temp files and
+    odd file names. Look only."""
+    cards = find_card()
+    if not cards:
+        log("No card found."); return []
+    root, folders = cards[0]
+    problems = []
+    for folder in folders:
+        path = folder_path(root, folder)
+        real = os.path.basename(path)
+        if real != folder:
+            problems.append(f"folder is named {real!r} instead of "
+                            f"{folder!r} (some launchers want lowercase)")
+        try:
+            names = sorted(os.listdir(path), key=str.lower)
+        except Exception:
+            continue
+        lower = {n.lower() for n in names}
+        for name in names:
+            full = os.path.join(path, name)
+            if not os.path.isfile(full) or name.startswith("."):
+                continue
+            stem, ext = os.path.splitext(name)
+            if name.endswith(".part"):
+                problems.append(f"{folder}/{name}: leftover temp file "
+                                "from an interrupted copy")
+                continue
+            if ext.lower() not in SYSTEMS[folder][1]:
+                continue
+            try:
+                if os.path.getsize(full) == 0:
+                    problems.append(f"{folder}/{name}: empty file (0 bytes), "
+                                    "this game cannot start")
+            except Exception:
+                continue
+            if name != name.strip() or "  " in name:
+                problems.append(f"{folder}/{name!r}: odd spaces in the name")
+            if ext.lower() == ".cue" and (stem + ".bin").lower() not in lower:
+                problems.append(f"{folder}/{name}: cue without its bin, "
+                                "the PS1 game will not load")
+            if ext.lower() == ".bin" and folder == "psx" \
+                    and (stem + ".cue").lower() not in lower:
+                problems.append(f"{folder}/{name}: bin without its cue, "
+                                "the PS1 game may not load")
+    if problems:
+        for problem in problems:
+            log("  " + problem)
+        log(f"{len(problems)} game file problems. Nothing was changed.")
+    else:
+        log("All game files look healthy.")
+    return problems
+
+
+def repair_gamelists(log=print):
+    """Rebuild every gamelist.xml from the games and covers that are
+    really on the card. Valid metadata is kept; a corrupt gamelist
+    is backed up first, never silently destroyed."""
+    cards = find_card()
+    if not cards:
+        log("No card found."); return []
+    root, folders = cards[0]
+    repaired = []
+    for folder in folders:
+        path = folder_path(root, folder)
+        try:
+            os.listdir(path)
+        except Exception as e:
+            log(f"{folder}: folder could not be read ({e}), skipped - "
+                "gamelist left untouched.")
+            continue
+        games = [name for _f, _p, name, _s in _iter_games(root, [folder])]
+        before = os.path.join(path, "gamelist.xml")
+        if not games and os.path.isfile(before):
+            try:
+                _copy_atomic(before, _unique_dest(before + ".bak"))
+                log(f"{folder}: no games found; old gamelist backed up "
+                    "before rebuilding.")
+            except Exception:
+                pass
+        had = os.path.isfile(before)
+        try:
+            write_gamelist(path, games)
+        except Exception as e:
+            log(f"{folder}: repair failed ({e})")
+            continue
+        repaired.append(folder)
+        log(f"{folder}: gamelist.xml {'rebuilt' if had else 'created'} "
+            f"with {len(games)} games.")
+    log("Gamelist repair done. Eject safely and check the library "
+        "on your R36S.")
+    return repaired
+
+
+def cleanup_empty_folders(log=print, apply=False):
+    """Empty folders inside system folders (and empty extra folders
+    on the card). System folders themselves always stay."""
+    cards = find_card()
+    if not cards:
+        log("No card found."); return []
+    root, folders = cards[0]
+    empty = []
+    for folder in folders:
+        path = folder_path(root, folder)
+        # repeat: removing a deep empty folder can empty its parent
+        changed = True
+        while changed:
+            changed = False
+            for dirpath, dirs, files in os.walk(path, topdown=False):
+                if os.path.normpath(dirpath) == os.path.normpath(path):
+                    continue
+                remaining = [d for d in dirs
+                             if os.path.join(dirpath, d) not in empty]
+                if not remaining and not files and dirpath not in empty:
+                    empty.append(dirpath)
+                    changed = True
+    for extra in ("ports", "tools", "apk", "bios", "Music"):
+        path = os.path.join(root, extra)
+        if os.path.isdir(path) and not os.listdir(path):
+            empty.append(path)
+    if not empty:
+        log("No empty folders found.")
+        return []
+    for path in empty:
+        log(("removed empty folder: " if apply else "empty folder: ")
+            + os.path.relpath(path, root))
+        if apply:
+            try:
+                os.rmdir(path)
+            except Exception as e:
+                log(f"  could not remove: {e}")
+    log(f"{len(empty)} empty folders " + ("removed." if apply
+        else "found. This was a preview; use the confirm button to remove."))
+    return empty
+
+
+def _latest_backup():
+    docs = os.path.join(os.path.expanduser("~"), "Documents")
+    try:
+        names = [n for n in os.listdir(docs)
+                 if n.startswith("Chief36S-")
+                 and os.path.isdir(os.path.join(docs, n))]
+    except Exception:
+        return None
+    if not names:
+        return None
+    return os.path.join(docs, max(names, key=lambda n: os.path.getmtime(
+        os.path.join(docs, n))))
+
+
+def verify_backup(log=print, backup_dir=None):
+    """Compare the newest backup in Documents with the card:
+    missing files and files whose content differs. Look only."""
+    cards = find_card()
+    if not cards:
+        log("No card found."); return None
+    root, _folders = cards[0]
+    backup = backup_dir or _latest_backup()
+    if not backup or not os.path.isdir(backup):
+        log("No Chief36S backup found in Documents yet. "
+            "Press Back Up Card 2 first.")
+        return None
+    manifest = os.path.join(backup, "chief36s-manifest.json")
+    rel_files = []
+    if os.path.isfile(manifest):
+        try:
+            with open(manifest, encoding="utf-8") as f:
+                rel_files = [e["path"] for e in json.load(f).get("files", [])
+                             if isinstance(e, dict) and e.get("path")]
+        except Exception:
+            rel_files = []
+    if not rel_files:
+        for dirpath, _dirs, files in os.walk(backup):
+            for name in files:
+                if name != "chief36s-manifest.json":
+                    rel_files.append(os.path.relpath(
+                        os.path.join(dirpath, name), backup))
+    safe_files = []
+    for rel in rel_files:
+        norm = os.path.normpath(str(rel))
+        if os.path.isabs(norm) or norm.startswith(".." + os.sep) or norm == "..":
+            log(f"  ignoring unsafe path in backup manifest: {rel}")
+            continue
+        safe_files.append(norm)
+    rel_files = safe_files
+    missing, different, same = [], [], 0
+    for rel in rel_files:
+        backed = os.path.join(backup, rel)
+        on_card = os.path.join(root, rel)
+        if not os.path.isfile(on_card):
+            missing.append(rel)
+            continue
+        try:
+            if os.path.getsize(backed) != os.path.getsize(on_card) or \
+                    _hash_file(backed) != _hash_file(on_card):
+                different.append(rel)
             else:
-                seen[digest] = game
-    log(f"Done: {removed} duplicate games removed. The first copy always stays.")
+                same += 1
+        except Exception:
+            different.append(rel)
+    log(f"Backup checked: {backup}")
+    log(f"  {same} files identical, {len(different)} different on the "
+        f"card, {len(missing)} no longer on the card.")
+    for rel in different[:20]:
+        log(f"  different: {rel}")
+    for rel in missing[:20]:
+        log(f"  missing on card: {rel}")
+    if different or missing:
+        log("Different/missing usually just means you played or added "
+            "games after the backup. Make a fresh backup to be safe.")
+    else:
+        log("Backup matches the card exactly.")
+    return {"same": same, "different": different, "missing": missing}
+
+
+def plan_restore_saves(backup_dir):
+    """Preview restoring saves from a backup folder to the card.
+    Returns [(backup_file, card_file, action)] where action is
+    'copy', 'same' or 'replace' (existing card save is kept as .bak)."""
+    cards = find_card()
+    if not cards:
+        raise ValueError("No card found.")
+    root, _folders = cards[0]
+    if not backup_dir or not os.path.isdir(backup_dir):
+        raise ValueError("That backup folder does not exist.")
+    plan = []
+    for dirpath, _dirs, files in os.walk(backup_dir):
+        for name in sorted(files, key=str.lower):
+            if _save_stem(name) is None:
+                continue
+            src = os.path.join(dirpath, name)
+            rel = os.path.relpath(src, backup_dir)
+            dest = os.path.join(root, rel)
+            if not os.path.isfile(dest):
+                plan.append((src, dest, "copy"))
+            else:
+                try:
+                    same = _hash_file(src) == _hash_file(dest)
+                except Exception:
+                    same = False
+                plan.append((src, dest, "same" if same else "replace"))
+    return plan
+
+
+def restore_saves(backup_dir, log=print):
+    """Restore saves from a backup. A different save already on the
+    card is first kept as a .bak copy, never silently overwritten."""
+    try:
+        plan = plan_restore_saves(backup_dir)
+    except ValueError as e:
+        log(str(e)); return []
+    done = []
+    for src, dest, action in plan:
+        if action == "same":
+            log(f"already the same, skipped: {os.path.basename(dest)}")
+            continue
+        try:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            if action == "replace":
+                kept = _unique_dest(dest + ".bak")
+                _copy_atomic(dest, kept)
+                log(f"kept current save as {os.path.basename(kept)}")
+            _copy_atomic(src, dest)
+            done.append(dest)
+            log(f"restored: {os.path.relpath(dest, os.path.dirname(os.path.dirname(dest)))}")
+        except Exception as e:
+            log(f"Could not restore {os.path.basename(src)}: {e}")
+    log(f"Restore done: {len(done)} saves restored.")
+    return done
+
+
+
+def wishlist_check(path, log=print):
+    """Compare a wishlist text file (one game per line) with the
+    card. Look only; downloads nothing."""
+    cards = find_card()
+    if not cards:
+        log("No card found."); return None
+    root, folders = cards[0]
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            wanted = [line.strip() for line in f
+                      if line.strip() and not line.strip().startswith("#")]
+    except Exception as e:
+        log(f"Wishlist could not be read: {e}")
+        return None
+    have = {}
+    for folder, _path, _name, stem in _iter_games(root, folders):
+        have.setdefault(clean(stem), (folder, pretty_name(stem)))
+    owned, missing = [], []
+    for wish in wanted:
+        key = clean(wish)
+        hit = have.get(key)
+        if hit is None and key:
+            for game_key, value in have.items():
+                if key in game_key or game_key in key:
+                    hit = value
+                    break
+        (owned if hit else missing).append((wish, hit))
+    log(f"Wishlist: {len(owned)} of {len(wanted)} already on the card.")
+    for wish, hit in owned:
+        log(f"  have it: {wish} ({hit[0]} - {hit[1]})")
+    for wish, _hit in missing:
+        log(f"  missing: {wish}")
+    log("Nothing was changed or downloaded.")
+    return {"owned": [w for w, _h in owned],
+            "missing": [w for w, _h in missing]}
+
+
+def storage_forecast(log=print):
+    """How much room is left, in games you can still add."""
+    import shutil
+    cards = find_card()
+    if not cards:
+        log("No card found."); return None
+    root, folders = cards[0]
+    _total, _used, free = shutil.disk_usage(root)
+    sizes = {}
+    for folder, path, name, _stem in _iter_games(root, folders):
+        sizes.setdefault(folder, []).append(_game_size(path, name))
+    log(f"Free space: {free / 2**30:.2f} GB.")
+    result = {"free_bytes": free}
+    for folder in folders:
+        games = sizes.get(folder, [])
+        if games:
+            avg = sum(games) / len(games)
+            fits = int(free // avg) if avg else 0
+            result[folder] = fits
+            log(f"  {folder}: average game {avg / 1024**2:.0f} MB, "
+                f"about {fits} more would fit.")
+    log("Estimate only: one big PSP game can use as much as "
+        "hundreds of NES games.")
+    return result
 
 
 # ---------- app cleanup via ADB ----------
@@ -2128,7 +3020,7 @@ def adb_screenshot(log=print):
     if not adb:
         return
     name = "r36s-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".png"
-    dest = os.path.join(os.path.expanduser("~/Pictures"), name)
+    dest = _unique_dest(os.path.join(os.path.expanduser("~/Pictures"), name))
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     try:
         with open(dest, "wb") as f:
@@ -2160,7 +3052,7 @@ def adb_record(log=print, seconds=15):
         log("Recording timed out.")
         return
     name = "r36s-recording-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".mp4"
-    dest = os.path.join(os.path.expanduser("~/Videos"), name)
+    dest = _unique_dest(os.path.join(os.path.expanduser("~/Videos"), name))
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     result = _adb_run(adb, ["pull", "/sdcard/chief36s-recording.mp4", dest],
                       timeout=180)
@@ -2429,6 +3321,7 @@ def main_ui():
     current_group = {"name": "All Tools"}
     empty_favorites = None  # built with the content area below
     empty_recent = None
+    empty_search = None
     stats_var = None        # header stats line, built below
     tool_commands = {}      # title -> command (command palette + recent)
     tool_meta = {}          # title -> (group, os tag, description)
@@ -2449,6 +3342,8 @@ def main_ui():
             empty_favorites.pack_forget()
         if empty_recent is not None:
             empty_recent.pack_forget()
+        if empty_search is not None:
+            empty_search.pack_forget()
         any_visible = False
         visible_count = 0
         for group_name, (container, grid, tag) in sections.items():
@@ -2497,6 +3392,8 @@ def main_ui():
         if current_group["name"] == "Recently Used" and not any_visible \
                 and empty_recent is not None:
             empty_recent.pack(fill="x", pady=24)
+        if query and not any_visible and empty_search is not None:
+            empty_search.pack(fill="x", pady=24)
         if stats_var is not None:
             stats_var.set(
                 f"{OS_LABELS[current_os['name']]} · {visible_count} tools shown"
@@ -2860,6 +3757,8 @@ def main_ui():
         import datetime
         stamp = datetime.datetime.now().strftime("%H:%M:%S")
         text = " ".join(str(a) for a in args)
+        if running.get("busy") and _log_tag(text) == "error":
+            running["saw_error"] = True
         def _write():
             log_box.insert("end", f"[{stamp}] ", "time")
             tag = _log_tag(text)
@@ -2907,6 +3806,7 @@ def main_ui():
                 log("Please wait, a task is already running.")
                 return
             running["busy"] = True
+            running["saw_error"] = False
             root.after(0, lambda: (status_var.set("● " + label + "..."),
                                    status_label.configure(fg=LIGHT),
                                    progress.pack(side="right", padx=14),
@@ -2920,6 +3820,8 @@ def main_ui():
                     ok = False
                     log(f"Error: {e}")
                 finally:
+                    if running.get("saw_error"):
+                        ok = False
                     running["busy"] = False
                     when = datetime.datetime.now().strftime("%H:%M:%S")
                     result = "ok" if ok else "error"
@@ -2991,6 +3893,13 @@ def main_ui():
     tk.Label(empty_favorites,
              text="Tap the star on any tool card to pin it here. "
                   "Your favorites are remembered.",
+             bg=BG, fg=MUTED, font=(FONT, 11)).pack(anchor="w")
+
+    empty_search = tk.Frame(content, bg=BG)
+    tk.Label(empty_search, text="⌕  No tools found", bg=BG, fg=LIGHT,
+             font=(FONT, 16, "bold")).pack(anchor="w", pady=(18, 4))
+    tk.Label(empty_search,
+             text="Try a shorter word, or press Esc to clear the search.",
              bg=BG, fg=MUTED, font=(FONT, 11)).pack(anchor="w")
 
     empty_recent = tk.Frame(content, bg=BG)
@@ -3083,6 +3992,8 @@ def main_ui():
                         bg=CARD, fg=RED if danger else TEXT, justify="left",
                         anchor="w", activebackground=CARD_HOVER,
                         activeforeground=TEXT, borderwidth=0, cursor="hand2",
+                        highlightthickness=2, highlightbackground=CARD,
+                        highlightcolor=PURPLE,
                         font=(FONT, 12, "bold"), padx=16, pady=14,
                         wraplength=760 if appearance["view"] == "list" else 220)
         btn.pack(side="left", fill="both", expand=True)
@@ -3093,6 +4004,8 @@ def main_ui():
                          bg=CARD, fg=STAR if pinned else MUTED,
                          activebackground=CARD_HOVER, activeforeground=STAR,
                          borderwidth=0, cursor="hand2", font=(FONT, 14),
+                         highlightthickness=2, highlightbackground=CARD,
+                         highlightcolor=PURPLE,
                          padx=8, pady=4)
         star.pack(side="right", anchor="n")
         star_buttons[title] = star
@@ -3231,6 +4144,43 @@ def main_ui():
         apply_palette()
         show_toast("Import Settings: done", ok=True)
 
+    def wishlist_prompt():
+        path = filedialog.askopenfilename(
+            title="Choose Wishlist Text File",
+            filetypes=[("Text", "*.txt"), ("All files", "*.*")])
+        if path:
+            busy(lambda: wishlist_check(path, log),
+                 "Checking Wishlist")()
+
+    def restore_saves_prompt():
+        folder = filedialog.askdirectory(
+            title="Choose a Chief36S Backup Folder")
+        if not folder:
+            return
+        try:
+            plan = plan_restore_saves(folder)
+        except ValueError as e:
+            messagebox.showwarning("Restore Saves", str(e), parent=root)
+            log(str(e))
+            return
+        todo = [item for item in plan if item[2] != "same"]
+        if not todo:
+            log("Restore Saves: every save in that backup is already "
+                "the same on the card. Nothing to do.")
+            return
+        preview = "\n".join(
+            f"{os.path.basename(dest)} ({action})"
+            for _src, dest, action in todo[:12])
+        if not messagebox.askyesno(
+                "Restore Saves",
+                f"Restore {len(todo)} save(s) from this backup?\n\n"
+                + preview
+                + "\n\nA different save already on the card is first "
+                  "kept as a .bak copy.", parent=root):
+            log("Restore Saves cancelled. Nothing was changed.")
+            return
+        busy(lambda: restore_saves(folder, log), "Restoring Saves")()
+
     # ---------- Games ----------
     g = section("Games", "Card 2 in your computer, then choose")
     card(g, 0, 0, "▦", "List All Games", "Every game per system, plus a total",
@@ -3261,6 +4211,12 @@ def main_ui():
          rename_game_prompt)
     card(g, 3, 2, "⇪", "Move Game to Folder", "Game, cover and save moved together",
          move_game_prompt)
+    card(g, 4, 0, "✓", "Game File Check", "Empty games, broken PS1 pairs, odd names",
+         busy(lambda: game_file_check(log), "Checking Game Files"))
+    card(g, 4, 1, "♥", "Wishlist Check", "Which wishlist games are already on the card?",
+         wishlist_prompt)
+    card(g, 4, 2, "▥", "Storage Forecast", "How many more games fit on the card?",
+         busy(lambda: storage_forecast(log), "Measuring Space"))
 
     # ---------- Covers & Names ----------
     g = section("Covers & Names", "No ScreenScraper needed, no duplicates")
@@ -3314,6 +4270,14 @@ def main_ui():
          busy(lambda: verify_gamelists(log), "Verifying Gamelists"))
     card(g, 2, 2, "⚠", "Wrong Folder Check", "Games in the wrong folder, duplicates across folders",
          busy(lambda: wrong_folder_check(log), "Checking Folders"))
+    card(g, 3, 0, "▣", "Cover Quality Check", "Broken, tiny, huge or orphan covers",
+         busy(lambda: cover_quality_check(log), "Checking Covers"))
+    card(g, 3, 1, "↻", "Repair Gamelists", "Rebuild gamelist.xml from real games and covers",
+         confirm_then("Repair Gamelists",
+                      "Rebuild every gamelist.xml from the games and covers "
+                      "on the card?\nValid metadata is kept and a corrupt "
+                      "gamelist is backed up first.",
+                      lambda: repair_gamelists(log), "Repairing Gamelists"))
 
     # ---------- Card ----------
     g = section("Card", "Backups, folders and space")
@@ -3347,6 +4311,14 @@ def main_ui():
                       lambda: card_speed_test(log), "Testing Card Speed"))
     card(g, 4, 1, "⚠", "Orphan Saves Check", "Saves whose game is gone. Look only",
          busy(lambda: orphan_saves(log), "Checking Saves"))
+    card(g, 4, 2, "♥", "Save Manager", "Every save per game, newest first",
+         busy(lambda: save_manager(log), "Reading Saves"))
+    card(g, 5, 0, "✓", "Verify Backup", "Does the newest backup match the card?",
+         busy(lambda: verify_backup(log), "Verifying Backup"))
+    card(g, 5, 1, "⇩", "Restore Saves", "Saves back from a backup; current kept as .bak",
+         restore_saves_prompt)
+    card(g, 5, 2, "⧉", "Duplicate Saves Check", "Identical save files. Look only",
+         busy(lambda: duplicate_saves_check(log), "Checking Saves"))
     g = section("Extra Tools", "Check, clean up and export")
     card(g, 0, 0, "▤", "Create Games Page", "Tidy HTML list of all your games",
          busy(lambda: export_games_html(log), "Creating Page"))
@@ -3372,6 +4344,12 @@ def main_ui():
          busy(lambda: export_settings(log), "Exporting Settings"))
     card(g, 3, 2, "⇩", "Import Settings", "Load a settings JSON file",
          import_settings_prompt)
+    card(g, 4, 1, "✕", "Remove Empty Folders", "Empty folders out; system folders stay",
+         confirm_then("Remove Empty Folders",
+                      "Remove empty folders inside the system folders?\n"
+                      "System folders themselves always stay.",
+                      lambda: cleanup_empty_folders(log, apply=True),
+                      "Removing Empty Folders"))
     card(g, 4, 0, "✕", "Clear Cover Cache", "Only this tool's cache; card covers stay",
          confirm_then("Clear Cover Cache",
                       "Delete this tool's cover thumbnail cache?\n"
